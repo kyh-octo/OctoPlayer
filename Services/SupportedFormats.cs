@@ -27,22 +27,15 @@ namespace OctoPlayer.Services
         };
 
         /// <summary>지원하는 모든 확장자(동영상 + 오디오)입니다.</summary>
-        public static readonly IReadOnlySet<string> AllExtensions =
-            new HashSet<string>(VideoExtensions.Concat(AudioExtensions), StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> Extensions =
+            new(VideoExtensions.Concat(AudioExtensions), StringComparer.OrdinalIgnoreCase);
+        public static IReadOnlySet<string> AllExtensions => Extensions;
 
         /// <summary>
         /// 지정한 경로의 확장자가 지원되는 미디어인지 여부를 반환합니다.
         /// </summary>
-        public static bool IsSupported(string path)
-        {
-            if (string.IsNullOrEmpty(path))
-            {
-                return false;
-            }
-
-            string ext = Path.GetExtension(path);
-            return !string.IsNullOrEmpty(ext) && AllExtensions.Contains(ext);
-        }
+        public static bool IsSupported(string path) =>
+            Extensions.GetAlternateLookup<ReadOnlySpan<char>>().Contains(Path.GetExtension(path.AsSpan()));
 
         /// <summary>
         /// 파일 열기 대화상자에 사용할 필터 문자열을 생성합니다.

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
@@ -14,119 +13,95 @@ namespace OctoPlayer.Services
     /// </summary>
     public sealed class ThumbnailCache : IDisposable
     {
-        private readonly ConcurrentDictionary<string, BitmapSource?> _cache = new(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentQueue<string> _pending = new();
-        private readonly HashSet<string> _queued = new(StringComparer.OrdinalIgnoreCase);
-        private readonly object _queueLock = new();
+        private const int Capacity = 192;
+        private readonly Dictionary<string, BitmapSource?> _cache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Queue<string> _cachedPaths = new();
+        private readonly Queue<string> _pending = new();
+        private readonly object _gate = new();
         private readonly int _width;
         private readonly int _height;
-        private readonly Action _onThumbnailReady;
-        private int _working;
-        private volatile bool _disposed;
+        private readonly Action<string, BitmapSource> _onThumbnailReady;
+        private bool _working;
+        private bool _disposed;
+        private string? _inFlight;
 
-        /// <param name="width">추출할 썸네일 최대 너비.</param>
-        /// <param name="height">추출할 썸네일 최대 높이(비율은 유지됩니다).</param>
-        /// <param name="onThumbnailReady">썸네일이 준비될 때마다 호출되는 콜백(백그라운드 스레드에서 호출됨).</param>
-        public ThumbnailCache(int width, int height, Action onThumbnailReady)
+        public ThumbnailCache(int width, int height, Action<string, BitmapSource> onThumbnailReady)
         {
             _width = width;
             _height = height;
             _onThumbnailReady = onThumbnailReady;
         }
 
-        /// <summary>
-        /// 캐시된 썸네일을 반환합니다. 아직 없으면 백그라운드 생성을 예약하고 null을 반환합니다.
-        /// </summary>
-        public BitmapSource? Get(string path)
+        public BitmapSource? TryGetCached(string path)
         {
-            if (_disposed)
-            {
-                return null;
-            }
+            lock (_gate) return _cache.GetValueOrDefault(path);
+        }
 
-            if (_cache.TryGetValue(path, out BitmapSource? cached))
+        // 스크롤하는 동안 지나친 행은 대기열에서 제거합니다. 추출 중인 한 장만 완료합니다.
+        public void SetRequests(IEnumerable<string> paths)
+        {
+            lock (_gate)
             {
-                return cached;
-            }
-
-            lock (_queueLock)
-            {
-                if (_queued.Add(path))
+                if (_disposed) return;
+                _pending.Clear();
+                foreach (string path in paths)
                 {
-                    _pending.Enqueue(path);
+                    if (!_cache.ContainsKey(path) && !StringComparer.OrdinalIgnoreCase.Equals(path, _inFlight))
+                        _pending.Enqueue(path);
                 }
+
+                if (_working || _pending.Count == 0) return;
+                _working = true;
+                new Thread(ProcessQueue)
+                {
+                    IsBackground = true,
+                    Priority = ThreadPriority.BelowNormal,
+                    Name = "OctoPlayer.Thumbnails"
+                }.Start();
             }
-
-            if (Interlocked.CompareExchange(ref _working, 1, 0) == 0)
-            {
-                StartWorker();
-            }
-
-            return null;
         }
-
-        /// <summary>
-        /// 추출 작업 스레드를 시작합니다. 셸 썸네일 추출은 영상 프레임 디코딩까지 하므로
-        /// 재생(디코딩)과 CPU/디스크를 다투지 않도록 낮은 우선순위 전용 스레드를 씁니다.
-        /// </summary>
-        private void StartWorker()
-        {
-            var worker = new Thread(ProcessQueue)
-            {
-                IsBackground = true,
-                Priority = ThreadPriority.BelowNormal,
-                Name = "OctoPlayer.Thumbnails"
-            };
-            worker.Start();
-        }
-
-        /// <summary>이미 추출된 썸네일만 반환합니다(생성 예약 없음).</summary>
-        public BitmapSource? TryGetCached(string path) =>
-            _cache.TryGetValue(path, out BitmapSource? bmp) ? bmp : null;
 
         private void ProcessQueue()
         {
-            try
+            while (true)
             {
-                while (!_disposed && _pending.TryDequeue(out string? path))
+                string path;
+                lock (_gate)
                 {
-                    BitmapSource? bmp = null;
-                    try
+                    if (_disposed || _pending.Count == 0)
                     {
-                        bmp = ExtractShellThumbnail(path, _width, _height);
+                        _working = false;
+                        return;
                     }
-                    catch
-                    {
-                        // 실패는 null로 캐시해 무한 재시도를 막습니다.
-                    }
+                    _inFlight = path = _pending.Dequeue();
+                }
 
+                BitmapSource? bmp = null;
+                try { bmp = ExtractShellThumbnail(path, _width, _height); }
+                catch { /* 추출 실패도 캐시하여 같은 요청의 반복을 막습니다. */ }
+
+                lock (_gate)
+                {
+                    _inFlight = null;
+                    if (_disposed) return;
+                    if (_cache.Count == Capacity) _cache.Remove(_cachedPaths.Dequeue());
                     _cache[path] = bmp;
-
-                    try
-                    {
-                        _onThumbnailReady();
-                    }
-                    catch
-                    {
-                        // UI 갱신 콜백 실패는 무시합니다.
-                    }
+                    _cachedPaths.Enqueue(path);
                 }
-            }
-            finally
-            {
-                Volatile.Write(ref _working, 0);
 
-                if (!_disposed && !_pending.IsEmpty && Interlocked.CompareExchange(ref _working, 1, 0) == 0)
-                {
-                    StartWorker();
-                }
+                if (bmp != null) _onThumbnailReady(path, bmp);
             }
         }
 
         public void Dispose()
         {
-            _disposed = true;
-            _cache.Clear();
+            lock (_gate)
+            {
+                _disposed = true;
+                _pending.Clear();
+                _cachedPaths.Clear();
+                _cache.Clear();
+            }
         }
 
         // -------------------------------------------------------------------

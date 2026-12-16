@@ -25,9 +25,16 @@ namespace OctoPlayer
     public partial class MainWindow : Window
     {
         private readonly string[] _startupArgs;
-        private readonly PlaylistManager _playlist = new();
+        private PlaylistManager _playlist = new();
+        private int _openVersion;
+        private int _initialScanVersion = -1;
+        private int _endedDuringScan = -1;
+        private bool _closing;
         private readonly AppSettings _settings = AppSettings.Load();
-        private readonly System.Collections.ObjectModel.ObservableCollection<PlaylistEntry> _entries = new();
+        private PlaylistItem? _highlightedItem;
+        private readonly HashSet<Image> _thumbnailImages = new();
+        private readonly DispatcherTimer _thumbnailTimer = new(DispatcherPriority.Background)
+            { Interval = TimeSpan.FromMilliseconds(80) };
         private ThumbnailCache _thumbnails = null!;
 
         private LibVLC _libVlc = null!;
@@ -173,13 +180,15 @@ namespace OctoPlayer
             // 준비 전 상호작용은 컨트롤 비활성화로 차단합니다(타이틀바 창 제어는 유지).
             ContentArea.IsEnabled = false;
 
-            PlaylistList.ItemsSource = _entries;
+            PlaylistList.ItemsSource = _playlist.Items;
+            _thumbnailTimer.Tick += (_, _) => UpdateThumbnailRequests();
 
             // 재생목록 패널은 창/전체화면 전환 시 부모가 바뀌고(MoveOverlaysTo*), 표시/숨김도
             // Visibility로 처리합니다. 그때마다 가상화 ListBox의 스크롤 위치가 맨 위로 초기화되므로
             // 패널이 다시 보일 때마다 현재 재생 항목으로 스크롤을 되돌립니다.
             PlaylistPanel.IsVisibleChanged += (_, args) =>
             {
+                ScheduleThumbnails();
                 if (args.NewValue is true)
                 {
                     // 레이아웃이 끝난 뒤에 스크롤해야 가상화 패널이 실제 위치를 계산할 수 있습니다.
@@ -213,7 +222,6 @@ namespace OctoPlayer
             UpdateRepeatButton();
             UpdateVolumeText();
             UpdateRateText();
-            _idleTimer.Start();
             _loaded = true;
 
             // 이전 버전이 삭제된 뒤에도 레지스트리에 남은 "죽은 연결 등록"을 현재 경로로 복구합니다.
@@ -275,6 +283,11 @@ namespace OctoPlayer
 
         private void Window_Closing(object? sender, CancelEventArgs e)
         {
+            _closing = true;
+            _idleTimer.Stop();
+            _toastTimer.Stop();
+            _openVersion++;
+            _playlistRefreshVersion++;
             // 이어보기용 마지막 위치 저장 (5초 이상 재생했고 거의 끝이 아닐 때만)
             if (_settings.ResumePlayback && _playlist.Current != null)
             {
@@ -296,6 +309,7 @@ namespace OctoPlayer
             SaveSettingsNow();
             _uiTimer.Stop();
             _controller?.Close();
+            _thumbnailTimer.Stop();
             _thumbnails.Dispose();
 
             // 백그라운드 초기화가 끝나기 전에 닫는 경우를 대비해 null 가드
@@ -606,6 +620,7 @@ namespace OctoPlayer
                 return;
             }
 
+            _openVersion++;
             var media = new Media(_libVlc, url, FromType.FromLocation);
             Interlocked.Exchange(ref _nextResumeAtMs, 0); // 스트림은 이어보기 없음(예약값 초기화)
             _nextResumeNeedsSeek = false;
@@ -618,6 +633,7 @@ namespace OctoPlayer
 
         private void Menu_CloseMedia(object? sender, RoutedEventArgs e)
         {
+            _openVersion++;
             StopPlaybackInternal();
             _currentMedia?.Dispose();
             _currentMedia = null;
@@ -642,29 +658,71 @@ namespace OctoPlayer
                 return;
             }
 
-            // 폴더 열람 + 자연 정렬은 느린 디스크에서 수 초가 걸릴 수 있어 백그라운드에서 수행합니다.
-            // (기존에는 시작 직후 UI 스레드에서 실행되어 창이 하얗게(응답 없음) 되는 원인이었습니다.)
-            (List<string> files, string? firstPlayable) =
-                await Task.Run(() => CollectPlayableFiles(list, autoScanFolder));
-
-            foreach (string file in files)
+            int version = ++_openVersion;
+            ++_playlistRefreshVersion;
+            bool started = false;
+            // 첫 파일을 직접 열면 폴더 전체의 열람·정렬을 기다리지 않고 재생부터 시작합니다.
+            if (_playlist.Count == 0 && autoScanFolder && SupportedFormats.IsSupported(list[0])
+                && await Task.Run(() => File.Exists(list[0])))
             {
-                _playlist.AddFile(file); // 중복은 내부에서 무시됨
+                if (version != _openVersion) return;
+                if (_playlist.Count == 0)
+                {
+                    _initialScanVersion = version;
+                    _playlist.AddFile(list[0]);
+                    _playlist.SelectByItemIndex(0);
+                    RefreshPlaylist();
+                    PlayCurrent();
+                    started = true;
+                }
             }
 
-            firstPlayable ??= _playlist.Items.Count > 0 ? _playlist.Items[0].FilePath : null;
-            _playlist.ReshuffleIfNeeded();
-            RefreshPlaylist();
+            if (version != _openVersion) return;
+            int revision = _playlistRefreshVersion;
+            bool buildNew = started || _playlist.Count == 0;
+            var result = await Task.Run(() =>
+            {
+                var (files, first) = CollectPlayableFiles(list, autoScanFolder);
+                return (files, first, prepared: buildNew ? BuildPlaylist(files) : null);
+            });
+            if (version != _openVersion) return;
+            _initialScanVersion = -1;
 
-            if (firstPlayable != null && _playlist.SelectByPath(firstPlayable) != null)
+            if (result.prepared != null && revision == _playlistRefreshVersion)
             {
-                PlayCurrent();
+                if (result.prepared.Count > 0)
+                    InstallPlaylist(result.prepared, started ? list[0] : result.first ?? result.files.FirstOrDefault());
             }
-            else if (_playlist.Current == null && _playlist.Count > 0)
+            else
             {
-                _playlist.SelectByItemIndex(0);
-                PlayCurrent();
+                foreach (string file in result.files) _playlist.AddFile(file);
+                _playlist.ReshuffleIfNeeded();
+                if (!started && _playlist.Count > 0)
+                    _playlist.SelectByPath(result.first ?? _playlist.Items[0].FilePath);
+                RefreshPlaylist();
             }
+            ++_playlistRefreshVersion;
+            if (!started && _playlist.Current != null) PlayCurrent();
+            // libVLC는 자연 종료 후 Stopped도 보내므로 상태 대신 종료를 받은 재생 요청을 확인합니다.
+            else if (started && _endedDuringScan == _playbackVersion)
+                HandleTrackEnded();
+        }
+
+        private static PlaylistManager BuildPlaylist(List<string> files)
+        {
+            var playlist = new PlaylistManager();
+            foreach (string file in files) playlist.AddFile(file);
+            return playlist;
+        }
+
+        private void InstallPlaylist(PlaylistManager playlist, string? currentPath)
+        {
+            playlist.RepeatMode = _playlist.RepeatMode;
+            if (currentPath != null) playlist.SelectByPath(currentPath);
+            playlist.SetShuffle(_playlist.IsShuffled);
+            _playlist = playlist;
+            PlaylistList.ItemsSource = playlist.Items;
+            UpdatePlayingHighlight();
         }
 
         /// <summary>
@@ -675,29 +733,35 @@ namespace OctoPlayer
             List<string> paths, bool autoScanFolder)
         {
             var files = new List<string>();
+            var scanned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string? firstPlayable = null;
 
             foreach (string path in paths)
             {
-                if (Directory.Exists(path))
-                {
-                    files.AddRange(PlaylistManager.ScanFolderFiles(path));
-                }
-                else if (SupportedFormats.IsSupported(path) && File.Exists(path))
+                string? directory = autoScanFolder ? Path.GetDirectoryName(path) : null;
+                if (SupportedFormats.IsSupported(path) && File.Exists(path))
                 {
                     firstPlayable ??= path;
-
-                    string? dir = autoScanFolder ? Path.GetDirectoryName(path) : null;
-                    if (!string.IsNullOrEmpty(dir))
-                    {
-                        files.AddRange(PlaylistManager.ScanFolderFiles(dir));
-                    }
-                    else
+                    if (string.IsNullOrEmpty(directory))
                     {
                         files.Add(path);
+                        continue;
                     }
                 }
+                else if (Directory.Exists(path))
+                {
+                    directory = Path.TrimEndingDirectorySeparator(path);
+                }
+                else continue;
+
+                // 같은 폴더에서 여러 파일을 선택해도 폴더 열람과 정렬은 한 번만 합니다.
+                if (scanned.Add(directory))
+                    files.AddRange(PlaylistManager.ScanFolderFiles(directory));
             }
+
+            if (firstPlayable != null && autoScanFolder &&
+                !files.Contains(firstPlayable, StringComparer.OrdinalIgnoreCase))
+                files.Add(firstPlayable);
 
             return (files, firstPlayable);
         }
@@ -1087,11 +1151,17 @@ namespace OctoPlayer
         /// <summary>한 곡 반복 또는 (전체 반복 + 단일 항목)처럼 같은 파일을 무한 반복해야 하는 상태인지.</summary>
         private bool WantsInfiniteLoop() =>
             _playlist.RepeatMode == RepeatMode.One
-            || (_playlist.RepeatMode == RepeatMode.All && _playlist.Count == 1);
+            || (_playlist.RepeatMode == RepeatMode.All && _playlist.Count == 1 && _initialScanVersion != _openVersion);
 
         private void HandleTrackEnded()
         {
             _abStartMs = _abEndMs = -1;
+            // 짧은 첫 파일이 폴더 탐색보다 먼저 끝났다면 정렬 후 다음 항목을 결정합니다.
+            if (_initialScanVersion == _openVersion && _playlist.RepeatMode != RepeatMode.One)
+            {
+                _endedDuringScan = _playbackVersion;
+                return;
+            }
 
             // 무한 반복이어야 하는데 자연 종료가 온 경우(내부 반복 미적용 미디어 등)의 안전망: 재시작.
             // 반복 횟수는 :input-repeat 옵션으로 VLC가 이미 N회 재생을 마쳤으므로 여기서는 진행만 합니다.
@@ -1117,6 +1187,7 @@ namespace OctoPlayer
 
         private async void StopPlaybackInternal()
         {
+            _endedDuringScan = -1;
             _transitioning = false; // 의도적 정지: 대기 화면 표시
             _pendingSeekMs = -1;
 
@@ -1308,7 +1379,7 @@ namespace OctoPlayer
                 }
 
                 string baseName = Path.GetFileNameWithoutExtension(videoPath);
-                foreach (string file in Directory.EnumerateFiles(dir))
+                foreach (string file in Directory.EnumerateFiles(dir, baseName + ".*"))
                 {
                     if (!SubtitleFiles.IsSubtitleFile(file) || !SubtitleFiles.MatchesVideo(file, baseName))
                     {
@@ -1878,9 +1949,11 @@ namespace OctoPlayer
                 ControlBar.Visibility = Visibility.Collapsed;
                 PlaylistPanel.Visibility = Visibility.Collapsed;
                 TopOverlay.Visibility = Visibility.Collapsed;
+                _idleTimer.Start();
             }
             else
             {
+                _idleTimer.Stop();
                 Topmost = _settings.AlwaysOnTop;
                 TitleBar.Visibility = Visibility.Visible;
                 Left = _restoreBounds.Left;
@@ -1911,7 +1984,7 @@ namespace OctoPlayer
                 return; // 이미 오버레이 배치
             }
 
-            ContentArea.Children.Remove(PlaylistPanel);
+            PlaybackArea.Children.Remove(PlaylistPanel);
             ContentArea.Children.Remove(ControlBar);
 
             Grid.SetRow(PlaylistPanel, 0);
@@ -1927,7 +2000,7 @@ namespace OctoPlayer
         /// <summary>창 모드: 재생목록(우측 열)/컨트롤바(하단 행)를 영상과 겹치지 않는 칸으로 옮깁니다.</summary>
         private void MoveOverlaysToWindowed()
         {
-            if (ContentArea.Children.Contains(PlaylistPanel))
+            if (PlaybackArea.Children.Contains(PlaylistPanel))
             {
                 return; // 이미 창 모드 배치
             }
@@ -1939,9 +2012,7 @@ namespace OctoPlayer
             Grid.SetColumn(PlaylistPanel, 1);
             Grid.SetRow(ControlBar, 1);
             Grid.SetColumn(ControlBar, 0);
-            Grid.SetColumnSpan(ControlBar, 2);
-
-            ContentArea.Children.Add(PlaylistPanel);
+            PlaybackArea.Children.Add(PlaylistPanel);
             ContentArea.Children.Add(ControlBar);
         }
 
@@ -2436,17 +2507,13 @@ namespace OctoPlayer
         private void OverlayRoot_MouseMove(object sender, MouseEventArgs e)
         {
             Mouse.OverrideCursor = null;
+            if (!_isFullscreen) return;
             _idleTimer.Stop();
             _idleTimer.Start();
 
             // 시크바(또는 볼륨) 드래그 중에는 컨트롤바를 자동으로 숨기지 않습니다.
             // 숨기면 WPF가 마우스 캡처를 놓아 드래그가 취소됩니다.
             if (_isSeeking || SeekSlider.IsMouseCaptureWithin || VolumeSlider.IsMouseCaptureWithin)
-            {
-                return;
-            }
-
-            if (!_isFullscreen)
             {
                 return;
             }
@@ -2523,6 +2590,7 @@ namespace OctoPlayer
 
         private void HideControlsWhenIdle()
         {
+            _idleTimer.Stop();
             // 전체화면에서 오버레이가 모두 숨겨진 상태로 가만히 있으면 커서도 숨깁니다.
             if (_isFullscreen
                 && ControlBar.Visibility != Visibility.Visible
@@ -2881,13 +2949,9 @@ namespace OctoPlayer
 
         private void RefreshPlaylist()
         {
-            _entries.Clear();
-            foreach (PlaylistItem item in _playlist.Items)
-            {
-                _entries.Add(new PlaylistEntry(item));
-            }
+            // 한 번만 변경을 알려 화면에 필요한 행만 다시 바인딩합니다.
+            PlaylistList.Items.Refresh();
             UpdatePlayingHighlight();
-            RequestThumbnailsIfNeeded();
         }
 
         // 사용자가 목록을 스크롤해 둔 위치를 보호하기 위한 플래그.
@@ -2906,17 +2970,15 @@ namespace OctoPlayer
 
         private void UpdatePlayingHighlight()
         {
-            int playing = _playlist.CurrentItemIndex;
-            for (int i = 0; i < _entries.Count; i++)
+            PlaylistItem? current = _playlist.Current;
+            if (_highlightedItem != current)
             {
-                _entries[i].IsPlaying = i == playing;
+                if (_highlightedItem != null) _highlightedItem.IsPlaying = false;
+                _highlightedItem = current;
+                if (current != null) current.IsPlaying = true;
             }
 
-            if (playing >= 0 && playing < _entries.Count)
-            {
-                PlaylistList.SelectedIndex = playing;
-            }
-
+            PlaylistList.SelectedIndex = _playlist.CurrentItemIndex;
             ScrollPlaylistToCurrent();
         }
 
@@ -2924,9 +2986,9 @@ namespace OctoPlayer
         private void ScrollPlaylistToCurrent()
         {
             int playing = _playlist.CurrentItemIndex;
-            if (playing < 0 || playing >= _entries.Count || !PlaylistList.IsVisible) return;
+            if (playing < 0 || playing >= _playlist.Count || !PlaylistList.IsVisible) return;
             _allowBringIntoView = true;
-            try { PlaylistList.ScrollIntoView(_entries[playing]); PlaylistList.UpdateLayout(); }
+            try { PlaylistList.ScrollIntoView(_playlist.Items[playing]); PlaylistList.UpdateLayout(); }
             finally { _allowBringIntoView = false; }
         }
 
@@ -3014,6 +3076,7 @@ namespace OctoPlayer
 
             (List<string> files, _) = await Task.Run(() => CollectPlayableFiles(list, autoScanFolder: false));
 
+            if (_closing) return;
             int added = 0;
             foreach (string file in files)
             {
@@ -3023,8 +3086,12 @@ namespace OctoPlayer
                 }
             }
 
-            _playlist.ReshuffleIfNeeded();
-            RefreshPlaylist();
+            if (added > 0)
+            {
+                ++_playlistRefreshVersion;
+                _playlist.ReshuffleIfNeeded();
+                RefreshPlaylist();
+            }
             ShowToast(Loc.F("S_PlAddedToast", added));
         }
 
@@ -3036,78 +3103,27 @@ namespace OctoPlayer
         /// <summary>재생목록 항목들이 속한 폴더를 다시 탐색해 목록을 갱신합니다. 재생은 중단하지 않습니다.</summary>
         private async void RefreshPlaylistFromDisk()
         {
-            // 항목이 처음 등장한 순서대로 폴더를 모읍니다(같은 폴더는 한 번만 스캔).
-            var folders = new List<string>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (PlaylistItem item in _playlist.Items)
-            {
-                string? dir = Path.GetDirectoryName(item.FilePath);
-                if (!string.IsNullOrEmpty(dir) && seen.Add(dir))
-                {
-                    folders.Add(dir);
-                }
-            }
-
-            if (folders.Count == 0)
-            {
-                return;
-            }
-
+            if (_playlist.Count == 0) return;
             int version = ++_playlistRefreshVersion;
-
-            // 폴더 열람은 느린 디스크에서 오래 걸릴 수 있어 UI 스레드 밖에서 수행합니다.
-            (List<string> files, List<string> failedFolders) = await Task.Run(() =>
+            var snapshot = _playlist.Items.ToArray();
+            var prepared = await Task.Run(() =>
             {
-                var scanned = new List<string>();
-                var failed = new List<string>();
-                foreach (string folder in folders)
+                var files = new List<string>(snapshot.Length);
+                foreach (var group in snapshot.GroupBy(i => Path.GetDirectoryName(i.FilePath),
+                             StringComparer.OrdinalIgnoreCase))
                 {
-                    if (PlaylistManager.TryScanFolderFiles(folder, out List<string> found))
-                    {
-                        scanned.AddRange(found);
-                    }
+                    if (!string.IsNullOrEmpty(group.Key) &&
+                        PlaylistManager.TryScanFolderFiles(group.Key, out var found))
+                        files.AddRange(found);
                     else
-                    {
-                        failed.Add(folder);
-                    }
+                        files.AddRange(group.Select(i => i.FilePath));
                 }
-                return (scanned, failed);
+                return BuildPlaylist(files);
             });
 
-            if (version != _playlistRefreshVersion)
-            {
-                return; // 더 새 갱신이 진행 중 → 이 결과는 폐기
-            }
-
-            // 접근하지 못한 폴더(네트워크 공유 끊김 등)의 기존 항목은 그대로 남깁니다.
-            // 잠깐 읽지 못했다는 이유로 목록에서 지우면 되돌릴 방법이 없습니다.
-            if (failedFolders.Count > 0)
-            {
-                var failedSet = new HashSet<string>(failedFolders, StringComparer.OrdinalIgnoreCase);
-                var known = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
-                foreach (PlaylistItem item in _playlist.Items)
-                {
-                    string? dir = Path.GetDirectoryName(item.FilePath);
-                    if (!string.IsNullOrEmpty(dir) && failedSet.Contains(dir) && known.Add(item.FilePath))
-                    {
-                        files.Add(item.FilePath);
-                    }
-                }
-            }
-
-            if (files.Count == 0)
-            {
-                // 모든 폴더를 읽지 못한 경우: 목록을 비우면 복구할 수 없으므로 그대로 둡니다.
-                ShowToast(Loc.F("S_PlRefreshedToast", _playlist.Count));
-                return;
-            }
-
-            // 스캔이 끝난 시점의 현재 항목을 기준으로 유지합니다(스캔 도중 트랙이 바뀌었을 수 있음).
-            string? currentPath = _playlist.Current?.FilePath;
-
-            // 현재 파일이 사라졌더라도 재생은 그대로 둡니다(목록에 강조 항목만 없어집니다).
-            _ = _playlist.ReplaceItems(files, currentPath);
-            RefreshPlaylist();
+            if (version != _playlistRefreshVersion) return;
+            // 갱신 중 트랙이 바뀔 수 있으므로 교체 시점의 선택을 보존합니다.
+            if (prepared.Count > 0) InstallPlaylist(prepared, _playlist.Current?.FilePath);
             ShowToast(Loc.F("S_PlRefreshedToast", _playlist.Count));
         }
 
@@ -3119,6 +3135,8 @@ namespace OctoPlayer
                 return;
             }
 
+            ++_playlistRefreshVersion;
+            ++_openVersion;
             _playlist.RemoveAt(index);
             RefreshPlaylist();
         }
@@ -3146,6 +3164,11 @@ namespace OctoPlayer
                 return;
             }
 
+            // 확인 창을 띄운 사이 폴더 탐색이 끝나면 원래 인덱스가 다른 파일을 가리킬 수 있습니다.
+            index = _playlist.IndexOfPath(item.FilePath);
+            if (index < 0) return;
+            ++_playlistRefreshVersion;
+            ++_openVersion;
             bool removingCurrent = _playlist.CurrentItemIndex == index;
             if (removingCurrent)
             {
@@ -3165,7 +3188,9 @@ namespace OctoPlayer
                 return;
             }
 
-            _playlist.RemoveAt(index);
+            ++_playlistRefreshVersion;
+            ++_openVersion;
+            _playlist.RemoveAt(_playlist.IndexOfPath(item.FilePath));
             RefreshPlaylist();
 
             if (removingCurrent)
@@ -3192,45 +3217,75 @@ namespace OctoPlayer
             // 템플릿을 바꾸면 항목 컨테이너가 다시 생성되면서 스크롤이 초기화되므로 다시 맞춥니다.
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, ScrollPlaylistToCurrent);
 
-            RequestThumbnailsIfNeeded();
+            ScheduleThumbnails();
             SaveSettings();
         }
 
-        private void RequestThumbnailsIfNeeded()
+        // 가상화 패널이 생성한 행만 추적합니다. 컨테이너를 재사용하면 경로도 바뀝니다.
+        private void Thumbnail_Loaded(object sender, RoutedEventArgs e)
         {
-            if (_playlistView != PlaylistViewMode.Thumbnails)
-            {
-                return;
-            }
-
-            foreach (PlaylistEntry entry in _entries)
-            {
-                entry.Thumbnail ??= _thumbnails.Get(entry.Item.FilePath);
-            }
+            var image = (Image)sender;
+            _thumbnailImages.Add(image);
+            BindThumbnail(image);
         }
 
-        // 썸네일 1장이 완성될 때마다 UI 갱신을 예약하면 큰 목록에서 예약이 목록 크기만큼
-        // 쌓입니다(각 예약이 전체 목록을 순회 → O(N²)). 플래그로 한 번의 패스로 모아 반영합니다.
-        private int _thumbnailApplyQueued;
-
-        private void OnThumbnailReady()
+        private void Thumbnail_Unloaded(object sender, RoutedEventArgs e)
         {
-            if (Interlocked.CompareExchange(ref _thumbnailApplyQueued, 1, 0) == 0)
+            var image = (Image)sender;
+            _thumbnailImages.Remove(image);
+            image.Source = null;
+            ScheduleThumbnails();
+        }
+
+        private void Thumbnail_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            if (sender is Image image && image.IsLoaded) BindThumbnail(image);
+        }
+
+        private void BindThumbnail(Image image)
+        {
+            image.Source = image.DataContext is PlaylistItem item
+                ? _thumbnails.TryGetCached(item.FilePath) : null;
+            ScheduleThumbnails();
+        }
+
+        private void ScheduleThumbnails()
+        {
+            _thumbnailTimer.Stop();
+            if (_closing) return;
+            if (_playlistView == PlaylistViewMode.Thumbnails && PlaylistList.IsVisible && _thumbnailImages.Count > 0)
+                _thumbnailTimer.Start();
+            else
+                _thumbnails.SetRequests(Array.Empty<string>());
+        }
+
+        private void UpdateThumbnailRequests()
+        {
+            _thumbnailTimer.Stop();
+            if (!PlaylistList.IsVisible || _playlistView != PlaylistViewMode.Thumbnails) return;
+
+            var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Image image in _thumbnailImages)
             {
-                Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+                if (image.DataContext is not PlaylistItem item || image.Source != null) continue;
+                image.Source = _thumbnails.TryGetCached(item.FilePath);
+                if (image.Source == null) paths.Add(item.FilePath);
+            }
+            _thumbnails.SetRequests(paths);
+        }
+
+        private void OnThumbnailReady(string path, ImageSource thumbnail)
+        {
+            if (Dispatcher.HasShutdownStarted) return;
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+            {
+                foreach (Image image in _thumbnailImages)
                 {
-                    _thumbnailApplyQueued = 0;
-                    ApplyReadyThumbnails();
-                });
-            }
-        }
-
-        private void ApplyReadyThumbnails()
-        {
-            foreach (PlaylistEntry entry in _entries)
-            {
-                entry.Thumbnail ??= _thumbnails.TryGetCached(entry.Item.FilePath);
-            }
+                    if (image.DataContext is PlaylistItem item &&
+                        string.Equals(item.FilePath, path, StringComparison.OrdinalIgnoreCase))
+                        image.Source = thumbnail;
+                }
+            });
         }
 
         private void PlaylistResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
@@ -3345,60 +3400,6 @@ namespace OctoPlayer
             TimeSpan t = TimeSpan.FromMilliseconds(milliseconds);
             return $"{(int)t.TotalHours:00}:{t.Minutes:00}:{t.Seconds:00}";
         }
-    }
-
-    /// <summary>재생목록 한 항목의 표시용 뷰모델입니다.</summary>
-    public sealed class PlaylistEntry : INotifyPropertyChanged
-    {
-        private ImageSource? _thumbnail;
-        private bool _isPlaying;
-
-        public PlaylistEntry(PlaylistItem item)
-        {
-            Item = item;
-        }
-
-        public PlaylistItem Item { get; }
-
-        public string Title => Item.DisplayName;
-
-        public ImageSource? Thumbnail
-        {
-            get => _thumbnail;
-            set
-            {
-                if (!ReferenceEquals(_thumbnail, value))
-                {
-                    _thumbnail = value;
-                    OnChanged(nameof(Thumbnail));
-                }
-            }
-        }
-
-        public bool IsPlaying
-        {
-            get => _isPlaying;
-            set
-            {
-                if (_isPlaying != value)
-                {
-                    _isPlaying = value;
-                    OnChanged(nameof(IsPlaying));
-                    OnChanged(nameof(PlayingVisibility));
-                    OnChanged(nameof(TitleBrush));
-                }
-            }
-        }
-
-        public Visibility PlayingVisibility => IsPlaying ? Visibility.Visible : Visibility.Collapsed;
-
-        public Brush TitleBrush => IsPlaying
-            ? (Brush)Application.Current.FindResource("AccentBrush")
-            : (Brush)Application.Current.FindResource("TextBrush");
-
-        public event PropertyChangedEventHandler? PropertyChanged;
-
-        private void OnChanged(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
     }
 
     /// <summary>휴지통 삭제(SHFileOperation, FOF_ALLOWUNDO)를 수행합니다.</summary>

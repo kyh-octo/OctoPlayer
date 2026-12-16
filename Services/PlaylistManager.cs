@@ -43,7 +43,7 @@ namespace OctoPlayer.Services
         /// </summary>
         public PlaylistItem? AddFile(string path)
         {
-            if (!SupportedFormats.IsSupported(path) || _paths.Contains(path))
+            if (!SupportedFormats.IsSupported(path) || !_paths.Add(path))
             {
                 return null;
             }
@@ -51,7 +51,6 @@ namespace OctoPlayer.Services
             var item = new PlaylistItem(path);
             _items.Add(item);
             _order.Add(_items.Count - 1);
-            _paths.Add(path);
             return item;
         }
 
@@ -222,7 +221,7 @@ namespace OctoPlayer.Services
                 return null;
             }
 
-            int pos = _order.IndexOf(itemIndex);
+            int pos = IsShuffled ? _order.IndexOf(itemIndex) : itemIndex;
             if (pos < 0)
             {
                 return null;
@@ -237,9 +236,12 @@ namespace OctoPlayer.Services
         /// </summary>
         public PlaylistItem? SelectByPath(string path)
         {
-            int idx = _items.FindIndex(i => string.Equals(i.FilePath, path, StringComparison.OrdinalIgnoreCase));
+            int idx = IndexOfPath(path);
             return idx >= 0 ? SelectByItemIndex(idx) : null;
         }
+
+        public int IndexOfPath(string path) =>
+            _items.FindIndex(i => string.Equals(i.FilePath, path, StringComparison.OrdinalIgnoreCase));
 
         /// <summary>
         /// 셔플 사용 여부를 설정합니다. 현재 재생 중인 항목은 유지됩니다.
@@ -347,7 +349,7 @@ namespace OctoPlayer.Services
                 FisherYates(_order);
             }
 
-            _position = currentItem >= 0 ? _order.IndexOf(currentItem) : (_order.Count > 0 ? 0 : -1);
+            _position = currentItem >= 0 ? _order.IndexOf(currentItem) : -1;
         }
 
         /// <summary>

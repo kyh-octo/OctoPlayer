@@ -16,6 +16,15 @@
     </shell:WindowChrome.WindowChrome>
 
     <Window.Resources>
+        <BooleanToVisibilityConverter x:Key="PlayingVisibility"/>
+        <Style x:Key="PlaylistText" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{StaticResource TextBrush}"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsPlaying}" Value="True">
+                    <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
         <!-- 재생목록: 제목 목록 보기 -->
         <DataTemplate x:Key="PlaylistTitleTemplate">
             <Grid Height="24">
@@ -24,9 +33,9 @@
                     <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
                 <Border Width="3" CornerRadius="1.5" Background="{StaticResource AccentBrush}"
-                        Visibility="{Binding PlayingVisibility}"/>
-                <TextBlock Grid.Column="1" Text="{Binding Title}" Margin="7,0,4,0" VerticalAlignment="Center"
-                           TextTrimming="CharacterEllipsis" Foreground="{Binding TitleBrush}"/>
+                        Visibility="{Binding IsPlaying, Converter={StaticResource PlayingVisibility}}"/>
+                <TextBlock Grid.Column="1" Text="{Binding DisplayName}" Margin="7,0,4,0" VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" Style="{StaticResource PlaylistText}"/>
             </Grid>
         </DataTemplate>
 
@@ -39,14 +48,15 @@
                     <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
                 <Border Width="3" CornerRadius="1.5" Background="{StaticResource AccentBrush}"
-                        Visibility="{Binding PlayingVisibility}"/>
+                        Visibility="{Binding IsPlaying, Converter={StaticResource PlayingVisibility}}"/>
                 <Border Grid.Column="1" Width="96" Height="54" Margin="6,0,0,0" CornerRadius="4"
                         Background="{StaticResource SurfaceBrush}" ClipToBounds="True">
-                    <Image Source="{Binding Thumbnail}" Stretch="Uniform"/>
+                    <Image Stretch="Uniform" Loaded="Thumbnail_Loaded" Unloaded="Thumbnail_Unloaded"
+                           DataContextChanged="Thumbnail_DataContextChanged"/>
                 </Border>
-                <TextBlock Grid.Column="2" Text="{Binding Title}" Margin="8,0,4,0" VerticalAlignment="Center"
+                <TextBlock Grid.Column="2" Text="{Binding DisplayName}" Margin="8,0,4,0" VerticalAlignment="Center"
                            TextWrapping="Wrap" MaxHeight="40" TextTrimming="CharacterEllipsis"
-                           Foreground="{Binding TitleBrush}" FontSize="12"/>
+                           Style="{StaticResource PlaylistText}" FontSize="12"/>
             </Grid>
         </DataTemplate>
     </Window.Resources>
@@ -74,15 +84,18 @@
              창 모드: 영상(좌) / 재생목록(우 열) / 컨트롤바(하단 행) — 서로 가리지 않음.
              전체화면: 재생목록/컨트롤바를 코드에서 OverlayRoot(영상 위 오버레이)로 옮겨 표시. -->
         <Grid x:Name="ContentArea" Grid.Row="1">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
             <Grid.RowDefinitions>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
+        <!-- 하단 바와 목록을 같은 Grid의 Auto 행/열에 놓으면 순환 측정 중에
+             목록이 무한 높이를 받아 화면 밖의 항목까지 모두 생성됩니다. -->
+        <Grid x:Name="PlaybackArea" Grid.Row="0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
         <vlc:VideoView x:Name="VideoView" Grid.Row="0" Grid.Column="0" Background="Black">
             <!-- 배경 알파를 1로 두는 이유: 오버레이는 투명 레이어드 창이라 완전 투명(alpha=0) 영역은
                  OS가 클릭을 아래(영상 창)로 통과시켜 더블클릭/우클릭/휠이 전혀 동작하지 않습니다. -->
@@ -250,6 +263,10 @@
 
                     <ListBox x:Name="PlaylistList" Grid.Row="1" Background="Transparent" BorderThickness="0"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.CanContentScroll="True"
+                             VirtualizingPanel.IsVirtualizing="True"
+                             VirtualizingPanel.VirtualizationMode="Recycling"
+                             VirtualizingPanel.CacheLength="0.5"
                              VirtualizingPanel.ScrollUnit="Pixel"
                              MouseDoubleClick="PlaylistList_MouseDoubleClick"
                              PreviewMouseRightButtonDown="PlaylistList_PreviewMouseRightButtonDown"
@@ -372,6 +389,7 @@
                 </Border>
             </Grid>
         </vlc:VideoView>
+        </Grid>
         </Grid>
     </Grid>
 </Window>
